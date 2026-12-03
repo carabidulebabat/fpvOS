@@ -1,0 +1,474 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Caddx Goggles L / Walksnail Ascent HD (Artosyn Proxima AR9311, board_id=401)
+ *
+ * Verified hardware summary (stock Ascent_L_Gnd_18_21_17.img ar_ldy_gnd +
+ * libmpp_service.so + /usrdata/run.sh):
+ *  1. Display path: 16-bit BT.1120 DVP VO (1920x1080 active, 2200x1125 total,
+ *     148.5 MHz @ 60 Hz) — NOT MIPI-DSI or LT9611 HDMI.
+ *     - &vo is enabled with artosyn,display-profile = "goggles-l-bt1120" and
+ *       artosyn,pll-syscon = <&mipi_tx_pll> (0x08850000 -> 594 MHz div2 ->
+ *       pixreg 0x0a10404c mux 7 div 1 -> 297 MHz 2x pixclk -> 148.5 MHz),
+ *       driving panel-goggles-l (compatible = "caddx,goggles-l-bt1120").
+ *     - &dsi stays disabled (unused on Goggles L; PLL block shared via syscon).
+ *     - Panel rails/straps: LCD scan straps (GPIO 105/106/108), PWM5 50 kHz
+ *       backlight (20000 ns period), I2C-4 (i2c@1208000, 400 kHz) for the
+ *       0x3e +/-6.0V bias IC, and /etc/init.d/S45goggles-l-panel for the
+ *       stock GPIO power/reset/standby/GM8827C_PDWN sequence.
+ *  2. All 8 front-panel inputs (5-way joystick + REC + ESC/BACK + MATCH/LINK)
+ *     are decoded from an analog resistor-ladder voltage via &adc (ar9311.dtsi
+ *     adc@a108000, channel 0) with optional /dev/i2c-1 @ 0x54 fallback.
+ *     Zero gpio-keys nodes are declared.
+ *     Active mode: Dual Auto (SoC SARADC ch0 + I2C-1 0x54 fallback)
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/input/input.h>
+#include "ar9311.dtsi"
+
+/ {
+	model = "Caddx Goggles L (AR9311)";
+	compatible = "caddx,goggles-l", "artosyn,proxima-9311";
+
+	aliases {
+		serial0 = &uart0;
+		i2c1 = &i2c1;
+		i2c4 = &i2c4;
+	};
+
+	chosen {
+		stdout-path = "serial0:1152000n8";
+		bootargs = "console=ttyS0,1152000 earlycon loglevel=7 mem=256M rdinit=/init";
+	};
+
+	/* Stock reserves the upper 256 MiB for Wave521C codec DMA. */
+	memory@20000000 {
+		device_type = "memory";
+		reg = <0 0x20000000 0 0x10000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		atf@23400000 {
+			reg = <0 0x23400000 0 0x00c00000>;
+			no-map;
+		};
+
+		ramoops@2ff00000 {
+			compatible = "ramoops";
+			reg = <0 0x2ff00000 0 0x00100000>;
+			record-size = <0x20000>;
+			console-size = <0x40000>;
+			pmsg-size = <0x20000>;
+			no-map;
+		};
+
+		codec_memory: codec-memory@30000000 {
+			compatible = "shared-dma-pool";
+			reg = <0 0x30000000 0 0x10000000>;
+			no-map;
+		};
+	};
+
+	psci {
+		compatible = "arm,psci-1.0";
+		method = "smc";
+	};
+
+	sd_vmmc: regulator-sd-vmmc {
+		compatible = "regulator-fixed";
+		regulator-name = "sd-3v3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&gpio 14 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+		regulator-always-on;
+	};
+
+	sd_vqmmc: regulator-sd-vqmmc {
+		compatible = "regulator-gpio";
+		regulator-name = "sd-vqmmc";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+		gpios = <&gpio 36 GPIO_ACTIVE_HIGH>;
+		gpios-states = <1>;
+		states = <3300000 1>;
+	};
+
+	radio_power: regulator-radio-power {
+		compatible = "regulator-fixed";
+		regulator-name = "radio-power";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&gpio 41 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+		regulator-always-on;
+		startup-delay-us = <100000>;
+	};
+
+	radio_vmmc: regulator-radio-vmmc {
+		compatible = "regulator-fixed";
+		regulator-name = "radio-3v3";
+		vin-supply = <&radio_power>;
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&gpio 12 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+		regulator-always-on;
+		startup-delay-us = <100000>;
+	};
+
+	radio_vqmmc: regulator-radio-vqmmc {
+		compatible = "regulator-gpio";
+		regulator-name = "radio-vqmmc";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpios = <&gpio 35 GPIO_ACTIVE_HIGH>;
+		gpios-states = <1>;
+		states = <3300000 1>;
+	};
+
+	radio_pwrseq: radio-pwrseq {
+		compatible = "artosyn,ar8030-pwrseq";
+		reset-gpios = <&gpio 3 GPIO_ACTIVE_LOW>;
+	};
+
+	/*
+	 * Verified LCD Backlight (stock /usrdata/run.sh: pwmchip0 ch 5,
+	 * period 20000 ns = 50 kHz, default duty ~19000 ns => level 7 = 242/255).
+	 */
+	backlight: backlight {
+		compatible = "pwm-backlight";
+		pwms = <&pwm0 5 20000>;
+		brightness-levels = <0 8 16 32 64 128 192 242 255>;
+		default-brightness-level = <7>;
+	};
+
+	/*
+	 * 16-bit BT.1120 DVP LCD panel (1920x1080@60, driven directly by &vo).
+	 * Backlight stays decoupled so S45goggles-l-panel sequences rails + I2C-4
+	 * 0x3e (+/-6.0V) before enabling PWM5.
+	 */
+	panel_goggles_l: panel-goggles-l {
+		compatible = "caddx,goggles-l-bt1120";
+
+		port {
+			panel_in_vo: endpoint {
+				remote-endpoint = <&vo_out_panel>;
+			};
+		};
+	};
+
+	/*
+	 * Analog Resistor-Ladder Keypad (SoC &adc channel 0: AR_ADC_CHN_0)
+	 * Each button switches a distinct resistor load; SoC reads keypad voltage.
+	 * No gpio-keys or gpio-keys-polled nodes are declared.
+	 */
+	adc-keys {
+		compatible = "adc-keys";
+		label = "goggles-l-adc-keys";
+		io-channels = <&adc 0>;
+		io-channel-names = "buttons";
+		keyup-threshold-microvolt = <1800000>;
+		poll-interval = <20>;
+
+		button-rec {
+			label = "REC";
+			linux,code = <KEY_RECORD>;
+			press-threshold-microvolt = <290000>;
+		};
+
+		button-esc {
+			label = "BACK / ESC";
+			linux,code = <KEY_ESC>;
+			press-threshold-microvolt = <500000>;
+		};
+
+		button-up {
+			label = "JOY UP";
+			linux,code = <KEY_UP>;
+			press-threshold-microvolt = <705000>;
+		};
+
+		button-left {
+			label = "JOY LEFT";
+			linux,code = <KEY_LEFT>;
+			press-threshold-microvolt = <915000>;
+		};
+
+		button-right {
+			label = "JOY RIGHT";
+			linux,code = <KEY_RIGHT>;
+			press-threshold-microvolt = <1120000>;
+		};
+
+		button-ok {
+			label = "JOY OK";
+			linux,code = <KEY_ENTER>;
+			press-threshold-microvolt = <1320000>;
+		};
+
+		button-down {
+			label = "JOY DOWN";
+			linux,code = <KEY_DOWN>;
+			press-threshold-microvolt = <1525000>;
+		};
+
+		button-match {
+			label = "LINK / MATCH";
+			linux,code = <KEY_WPS_BUTTON>;
+			press-threshold-microvolt = <1725000>;
+		};
+	};
+};
+
+&cpu0 {
+	enable-method = "psci";
+};
+
+&cpu1 {
+	enable-method = "psci";
+};
+
+&ge2d {
+	status = "okay";
+};
+
+&vpu {
+	status = "okay";
+	artosyn,enable-encoder;
+	memory-region = <&codec_memory>;
+};
+
+/*
+ * SoC internal SARADC (adc@a108000 in ar9311.dtsi):
+ *   ch0 -> Front-panel keypad resistor ladder (290..1725 mV +/-79 mV)
+ *   ch1 -> Battery voltage divider sense (uav_ar_misc_get_battery_voltage_mv)
+ */
+&adc {
+	status = "okay";
+};
+
+/*
+ * I2C-1 bus: optional external keypad ADC at 0x54 (Goggles L prj_type=1).
+ * Intentionally NO bridge@3b / lontium,lt9611 child node.
+ */
+&i2c1 {
+	status = "okay";
+	clock-frequency = <400000>;
+	i2c-sda-hold-time-ns = <300>;
+	i2c-sda-falling-time-ns = <300>;
+	i2c-scl-falling-time-ns = <300>;
+};
+
+&soc {
+	/*
+	 * MIPI TX PLL syscon (0x08850000): programs mipi_tx_pll_div2 = 594 MHz
+	 * (div 0x06bbe7dd, ctrl 0x0410b016, range 0x00011400) for &vo 2x pixclk
+	 * = 297 MHz (148.5 MHz 1080p60 BT.1120) while keeping &dsi disabled.
+	 */
+	mipi_tx_pll: syscon@8850000 {
+		compatible = "artosyn,ar9311-mipi-tx-pll", "syscon";
+		reg = <0 0x08850000 0 0x1000>;
+	};
+
+	/*
+	 * I2C-4 bus (0x01208000, 400 kHz, GIC_SPI 36): present in stock DTB,
+	 * omitted from common ar9311.dtsi. Drives the 0x3e LCD +/-6.0V bias IC
+	 * (VPOS reg 0x00 = 0x14, VNEG reg 0x01 = 0x14 via S45goggles-l-panel).
+	 */
+	i2c4: i2c@1208000 {
+		compatible = "snps,designware-i2c";
+		reg = <0 0x01208000 0 0x2000>;
+		interrupts = <GIC_SPI 36 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clk150m>;
+		clock-frequency = <400000>;
+		i2c-sda-hold-time-ns = <300>;
+		i2c-sda-falling-time-ns = <300>;
+		i2c-scl-falling-time-ns = <300>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+	};
+};
+
+&pwm0 {
+	status = "okay";
+};
+
+&qspi {
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		spi-max-frequency = <150000000>;
+
+		partitions {
+			compatible = "fpvos,ar9311-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "boot-protected";
+				reg = <0x0 0xb40000>;
+				read-only;
+			};
+			partition@b40000 {
+				label = "kernel";
+				reg = <0xb40000 0x600000>;
+			};
+			partition@1140000 {
+				label = "dtb";
+				reg = <0x1140000 0x60000>;
+			};
+			partition@11a0000 {
+				label = "vendor-rootfs";
+				reg = <0x11a0000 0x1500000>;
+				read-only;
+			};
+			partition@26a0000 {
+				label = "fpvos";
+				reg = <0x26a0000 0x1500000>;
+			};
+			partition@3ba0000 {
+				label = "vendor-data";
+				reg = <0x3ba0000 0x2c00000>;
+				read-only;
+			};
+			partition@67a0000 {
+				label = "fpv_data";
+				reg = <0x67a0000 0x1600000>;
+			};
+			partition@7da0000 {
+				label = "vendor-tail";
+				reg = <0x7da0000 0x260000>;
+				read-only;
+			};
+		};
+	};
+};
+
+&gpio {
+	status = "okay";
+
+	usb-device-hog {
+		gpio-hog;
+		gpios = <9 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "usb-device-mode";
+	};
+
+	usb-debug-hog {
+		gpio-hog;
+		gpios = <10 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "usb-debug-select";
+	};
+
+	/* Verified stock /usrdata/run.sh LCD panel scan straps (set once) */
+	lcd-updn-hog {
+		gpio-hog;
+		gpios = <105 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "lcd-updn";
+	};
+
+	lcd-shlr-hog {
+		gpio-hog;
+		gpios = <106 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "lcd-shlr";
+	};
+
+	lcd-rom-hog {
+		gpio-hog;
+		gpios = <108 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "lcd-rom";
+	};
+};
+
+&mmc_clocks {
+	status = "okay";
+	artosyn,clock-config = <0x87 2>, <0x80 0>;
+};
+
+/* SDIO Host 0 -> AR8030 Radio Baseband (1b00000.mmc) */
+&mmc0 {
+	status = "okay";
+	clock-frequency = <100000000>;
+	max-frequency = <50000000>;
+	bus-width = <4>;
+	cap-sd-highspeed;
+	cap-sdio-irq;
+	broken-cd;
+	no-mmc;
+	no-sd;
+	no-1-8-v;
+	vmmc-supply = <&radio_vmmc>;
+	vqmmc-supply = <&radio_vqmmc>;
+	mmc-pwrseq = <&radio_pwrseq>;
+};
+
+/* SD Host 1 -> Removable microSD card (DVR + SD-card fpvOS updates + state) */
+&mmc1 {
+	status = "okay";
+	clock-frequency = <100000000>;
+	max-frequency = <50000000>;
+	card-detect-delay = <200>;
+	vmmc-supply = <&sd_vmmc>;
+	vqmmc-supply = <&sd_vqmmc>;
+	bus-width = <4>;
+	cap-sd-highspeed;
+	disable-wp;
+	no-1-8-v;
+	no-mmc;
+	no-sdio;
+};
+
+&usb {
+	status = "okay";
+	dr_mode = "peripheral";
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&watchdog {
+	status = "okay";
+};
+
+/*
+ * Display VO / 16-bit BT.1120 DVP output (hardware-verified from stock
+ * Ascent_L_Gnd_18_21_17.img libmpp_service.so + ar_ldy_gnd):
+ *  - &vo drives panel_goggles_l at 1920x1080@60 (2200x1125, 148.5 MHz) via
+ *    0001-drm-artosyn-goggles-l-bt1120.patch (VO_DPI_CTRL=0x00110211,
+ *    VO_DVP_OUT_CTRL=0x002c0181, BT.709 limited output CSC, dither).
+ *  - &dsi stays disabled (Goggles L does not use MIPI-DSI; the 0x08850000
+ *    PLL registers are programmed via &mipi_tx_pll syscon).
+ */
+&vo {
+	status = "okay";
+	artosyn,display-profile = "goggles-l-bt1120";
+	artosyn,pll-syscon = <&mipi_tx_pll>;
+
+	port {
+		vo_out_panel: endpoint {
+			remote-endpoint = <&panel_in_vo>;
+		};
+	};
+};
+
+&dsi {
+	status = "disabled";
+};

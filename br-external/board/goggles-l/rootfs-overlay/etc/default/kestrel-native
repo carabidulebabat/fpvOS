@@ -1,0 +1,10 @@
+# Caddx Goggles L (AR9311, board_id=401) kestrel-native runtime defaults
+# Verified PWM5 backlight node (50 kHz, period 20000 ns, pwm-backlight).
+# Video scanout: /dev/dri/card0 via 16-bit BT.1120 VO DRM/KMS (1920x1080@60).
+KESTREL_NATIVE_BACKLIGHT=/sys/class/backlight/backlight/brightness
+KESTREL_NATIVE_BRIGHTNESS=7
+KESTREL_NATIVE_NO_RADIO=0
+
+# Analog ADC keypad mode hint for kestrel-gnd (dual_auto | soc_saradc | i2c1_adc)
+KESTREL_PANEL_BOARD="caddx,goggles-l"
+KESTREL_PANEL_ADC_MODE="dual_auto"
