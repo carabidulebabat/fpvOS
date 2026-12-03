@@ -1,0 +1,2 @@
+firmware=bb_demo_gnd_3v3.img
+config=bb_config_gnd.json

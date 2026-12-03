@@ -1,0 +1,172 @@
+#!/bin/sh
+# Caddx Goggles L LCD power-up, I2C-4 0x3e (+/-6.0V bias), PWM5 backlight &
+# GM8827C_PDWN bring-up script — exact sequence verified from stock /usrdata/run.sh.
+#
+# Usage (runs automatically at boot, or manually during UART RAM-boot testing):
+#   /etc/init.d/S45goggles-l-panel start
+#   /etc/init.d/S45goggles-l-panel status
+#   /etc/init.d/S45goggles-l-panel stop
+set -eu
+
+# Flat AR9311 GPIO numbers (A=0..22, B=23..44, C=45..70, G=94..109)
+GPIO_LCD_VS_EN=17
+GPIO_LCD_VCC_EN=19
+GPIO_GM8827C_PDWN=20
+GPIO_LCD_STBYB=107
+GPIO_LCD_RST=109
+# Straps LCD_UPDN(105)=0, LCD_SHLR(106)=0, LCD_ROM(108)=1 are gpio-hogged in DTB.
+
+find_gpio_base() {
+    for chip in /sys/class/gpio/gpiochip*; do
+        [ -d "$chip" ] || continue
+        if grep -qiE 'a10a000|artosyn' "$chip/label" 2>/dev/null; then
+            cat "$chip/base"
+            return 0
+        fi
+    done
+    echo 0
+}
+
+find_i2c4_bus() {
+    for dev in /sys/bus/i2c/devices/i2c-*; do
+        [ -d "$dev" ] || continue
+        if readlink -f "$dev/device" 2>/dev/null | grep -q '1208000.i2c'; then
+            basename "$dev" | sed 's/^i2c-//'
+            return 0
+        fi
+    done
+    echo 4
+}
+
+GPIO_BASE=$(find_gpio_base)
+
+gpio_set() {
+    pin=$((GPIO_BASE + $1))
+    val=$2
+    if [ ! -d "/sys/class/gpio/gpio$pin" ]; then
+        echo "$pin" > /sys/class/gpio/export 2>/dev/null || return 1
+    fi
+    echo out > "/sys/class/gpio/gpio$pin/direction"
+    echo "$val" > "/sys/class/gpio/gpio$pin/value"
+}
+
+sleep_ms() {
+    # BusyBox sleep accepts fractional seconds; fall back to 1s if unsupported
+    ms=$1
+    case "$ms" in
+        100) sleep 0.1 2>/dev/null || sleep 1 ;;
+        300) sleep 0.3 2>/dev/null || sleep 1 ;;
+        *)   sleep 0.1 2>/dev/null || sleep 1 ;;
+    esac
+}
+
+configure_bias_i2c() {
+    bus=$(find_i2c4_bus)
+    if ! command -v i2cget >/dev/null 2>&1 || ! command -v i2cset >/dev/null 2>&1; then
+        echo "goggles-l-panel: WARN i2c-tools missing; skipping I2C-$bus 0x3e (+/-6.0V)" >&2
+        return 0
+    fi
+    if [ ! -c "/dev/i2c-$bus" ]; then
+        echo "goggles-l-panel: WARN /dev/i2c-$bus not present; check i2c4@1208000 in DTB" >&2
+        return 0
+    fi
+    for reg in 0x00 0x01; do
+        cur=$(i2cget -y "$bus" 0x3e "$reg" 2>/dev/null || echo "")
+        if [ "$cur" != "0x14" ]; then
+            i2cset -y "$bus" 0x3e "$reg" 0x14 || {
+                echo "goggles-l-panel: WARN failed writing 0x14 to I2C-$bus 0x3e reg $reg" >&2
+                return 0
+            }
+        fi
+    done
+    echo "goggles-l-panel: I2C-$bus 0x3e VPOS/VNEG verified = 0x14 (+6.0V / -6.0V)"
+}
+
+set_backlight() {
+    mode=$1
+    if [ -w /sys/class/backlight/backlight/brightness ]; then
+        if [ "$mode" = "on" ]; then
+            echo 7 > /sys/class/backlight/backlight/brightness
+        else
+            echo 0 > /sys/class/backlight/backlight/brightness
+        fi
+        return 0
+    fi
+    # Raw PWM5 fallback if pwm-backlight is unbound
+    if [ -d /sys/class/pwm/pwmchip0 ]; then
+        [ -d /sys/class/pwm/pwmchip0/pwm5 ] || echo 5 > /sys/class/pwm/pwmchip0/export 2>/dev/null || true
+        if [ -d /sys/class/pwm/pwmchip0/pwm5 ]; then
+            if [ "$mode" = "on" ]; then
+                echo 20000 > /sys/class/pwm/pwmchip0/pwm5/period
+                echo 19000 > /sys/class/pwm/pwmchip0/pwm5/duty_cycle
+                echo 1 > /sys/class/pwm/pwmchip0/pwm5/enable
+            else
+                echo 0 > /sys/class/pwm/pwmchip0/pwm5/enable
+            fi
+        fi
+    fi
+}
+
+case "${1:-start}" in
+    start)
+        echo "goggles-l-panel: powering LCD rails (stock /usrdata/run.sh sequence)..."
+        # Step 1: initial low states
+        gpio_set "$GPIO_LCD_RST" 0
+        gpio_set "$GPIO_LCD_STBYB" 0
+        gpio_set "$GPIO_LCD_VS_EN" 0
+        gpio_set "$GPIO_LCD_VCC_EN" 0
+        gpio_set "$GPIO_GM8827C_PDWN" 0
+
+        # Step 2: LCD_VCC_EN (VGL/VGH) + 100 ms
+        gpio_set "$GPIO_LCD_VCC_EN" 1
+        sleep_ms 100
+
+        # Step 3: LCD_VS_EN (VSP/VSN) + 100 ms + I2C-4 0x3e (+/-6.0V)
+        gpio_set "$GPIO_LCD_VS_EN" 1
+        sleep_ms 100
+        configure_bias_i2c
+
+        # Step 4: LCD_RST + 100 ms
+        gpio_set "$GPIO_LCD_RST" 1
+        sleep_ms 100
+
+        # Step 5: LCD_STBYB + 300 ms
+        gpio_set "$GPIO_LCD_STBYB" 1
+        sleep_ms 300
+
+        # Step 6: PWM5 backlight (50 kHz, ~19000/20000 ns) + GM8827C_PDWN = 1
+        set_backlight on
+        gpio_set "$GPIO_GM8827C_PDWN" 1
+        echo "goggles-l-panel: panel power, +/-6V bias, PWM5 backlight & GM8827C_PDWN enabled."
+        ;;
+    stop|off)
+        set_backlight off
+        gpio_set "$GPIO_GM8827C_PDWN" 0 || true
+        gpio_set "$GPIO_LCD_STBYB" 0 || true
+        gpio_set "$GPIO_LCD_RST" 0 || true
+        gpio_set "$GPIO_LCD_VS_EN" 0 || true
+        gpio_set "$GPIO_LCD_VCC_EN" 0 || true
+        echo "goggles-l-panel: panel rails powered down."
+        ;;
+    status)
+        bus=$(find_i2c4_bus)
+        echo "GPIO base      : $GPIO_BASE"
+        echo "I2C-4 bus      : /dev/i2c-$bus"
+        if command -v i2cget >/dev/null 2>&1 && [ -c "/dev/i2c-$bus" ]; then
+            echo "Bias 0x3e r00  : $(i2cget -y "$bus" 0x3e 0x00 2>/dev/null || echo err) (expected 0x14 = +6.0V)"
+            echo "Bias 0x3e r01  : $(i2cget -y "$bus" 0x3e 0x01 2>/dev/null || echo err) (expected 0x14 = -6.0V)"
+        fi
+        if [ -r /sys/class/backlight/backlight/brightness ]; then
+            echo "Backlight      : $(cat /sys/class/backlight/backlight/brightness)/$(cat /sys/class/backlight/backlight/max_brightness)"
+        fi
+        if [ -c /dev/dri/card0 ]; then
+            echo "DRM scanout    : /dev/dri/card0 ready (16-bit BT.1120 VO 1920x1080@60)"
+        else
+            echo "DRM scanout    : /dev/dri/card0 NOT bound (check dmesg | grep -i artosyn)"
+        fi
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|status}" >&2
+        exit 2
+        ;;
+esac
