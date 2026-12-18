@@ -1,0 +1,6 @@
+#!/bin/sh
+case "$1" in
+  start) /usr/sbin/ar9311-media-start ;;
+  stop) ;;
+  *) echo "Usage: $0 {start|stop}" >&2; exit 1 ;;
+esac

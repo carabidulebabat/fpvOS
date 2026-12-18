@@ -1,0 +1,43 @@
+#!/bin/sh
+# Optional on-device SD-card NAND updater for Goggles L once fpvOS is booted.
+# Triggered when BOTH /mnt/sd/fpvos-goggles-l.img (FPVOSUP1) and
+# /mnt/sd/fpvos-flash.trigger exist on the microSD root (or invoked manually
+# via: /etc/init.d/S47fpvos-sd-update flash /mnt/sd/fpvos-goggles-l.img).
+# Note: Stock Walksnail artosyn_upgrade checks RSA-2048 signatures on stock
+# OTRA .img files; this hook handles unsigned fpvOS .img/.fwu updates once
+# fpvOS (or RAM-booted fpvos-recovery) is running.
+set -eu
+
+IMG_PATH=""
+case "${1:-}" in
+    start)
+        mountpoint -q /mnt/sd || exit 0
+        [ -f /mnt/sd/fpvos-flash.trigger ] || exit 0
+        for cand in /mnt/sd/fpvos-goggles-l.img /mnt/sd/fpvos-goggles-l.fwu; do
+            if [ -f "$cand" ]; then
+                IMG_PATH="$cand"
+                break
+            fi
+        done
+        [ -n "$IMG_PATH" ] || exit 0
+        ;;
+    flash)
+        IMG_PATH="${2:-/mnt/sd/fpvos-goggles-l.img}"
+        [ -f "$IMG_PATH" ] || { echo "SD image not found: $IMG_PATH" >&2; exit 1; }
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+
+echo "fpvOS SD updater: staging $IMG_PATH into RAM..."
+mkdir -p /tmp/sd-update
+cp "$IMG_PATH" /tmp/sd-update/package.fwu
+rm -f /mnt/sd/fpvos-flash.trigger
+mv "$IMG_PATH" "${IMG_PATH}.flashed" 2>/dev/null || true
+sync
+
+/usr/libexec/fpvos-update-backend clean
+/usr/libexec/fpvos-update-backend verify /tmp/sd-update/package.fwu
+/usr/libexec/fpvos-update-backend install /tmp/sd-update/package.fwu
+/usr/libexec/fpvos-update-backend reboot

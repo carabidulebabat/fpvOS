@@ -1,0 +1,363 @@
+From: fpvOS Goggles L Board Pack <fpvos@local>
+Subject: [PATCH] drm/artosyn: add Caddx Goggles L 16-bit BT.1120 DVP display output
+
+Add the hardware-verified "goggles-l-bt1120" display profile to the Artosyn
+AR9311 VO DRM/KMS driver and a minimal platform drm_panel driver for the
+Caddx Goggles L / Walksnail Ascent L 1080p60 BT.1120 LCD panel.
+
+Every register address and value is recovered directly from stock
+Ascent_L_Gnd_18_21_17.img (ar_ldy_gnd + libmpp_service.so):
+- MIPI TX PLL (0x08850000 via optional artosyn,pll-syscon):
+  +0x0a0=0x2, +0x2c4=0x0410b016, +0x38c=0x00011400, +0x2c0=0x06bbe7dd
+  -> mipi_tx_pll_div2 = 594 MHz; pixreg 0x0a10404c = BIT(12) | 0x701 -> 297 MHz
+  (2x 148.5 MHz pixel clock for 2200x1125@60 Hz).
+- VO timing: H_ACT_FP=0x08980780, H_SA_BP=0x444c0780,
+  V_ACT_FP=0x04650438, V_SA_BP=0x42328438.
+- VO output mode: VO_DPI_FORMAT=5, VO_PANEL_CTRL=0x111,
+  VO_DPI_CTRL=0x00110211 (DVP+BT1120 YUV), VO_DVP_OUT_CTRL=0x002c0181
+  (BT.1120 internal EAV/SAV sync, YCR_YCB, clk_pol=3).
+- VO output RGB->YUV CSC (0x1ec0..0x1f38): stock csc[0] BT.709 limited range
+  (Y 16..234, Cb/Cr 16..240) to prevent active pixels colliding with 0x00/0xFF
+  BT.1120 sync codes.
+- VO hardware dither: 0x1410=0x80000000, 0x1420=0x6e4ca280, 0x1428=0x5d7f91b3.
+
+---
+diff --git a/drivers/gpu/drm/artosyn/Kconfig b/drivers/gpu/drm/artosyn/Kconfig
+index 806c3a9..a3afa90 100644
+--- a/drivers/gpu/drm/artosyn/Kconfig
++++ b/drivers/gpu/drm/artosyn/Kconfig
+@@ -28,3 +28,12 @@ config DRM_PANEL_BETAFPV_VR04_PRO
+ 	help
+ 	  The 1080p display of the BETAFPV VR04 HD Pro goggles: a GM8773C
+ 	  on I2C that takes the SoC's DSI video and sends the panel its init.
++
++config DRM_PANEL_GOGGLES_L_BT1120
++	tristate "Caddx Goggles L 16-bit BT.1120 DVP LCD panel"
++	depends on OF && DRM
++	select DRM_PANEL
++	select DRM_PANEL_BRIDGE
++	help
++	  1080p60 16-bit BT.1120 DVP LCD panel used by Caddx Goggles L /
++	  Walksnail Ascent L goggles.
+diff --git a/drivers/gpu/drm/artosyn/Makefile b/drivers/gpu/drm/artosyn/Makefile
+index 70261fc..9521692 100644
+--- a/drivers/gpu/drm/artosyn/Makefile
++++ b/drivers/gpu/drm/artosyn/Makefile
+@@ -1,3 +1,4 @@
+ obj-$(CONFIG_DRM_ARTOSYN) += artosyn_vo.o artosyn_dsi.o
+ obj-$(CONFIG_DRM_PANEL_QIYANG_QY45043A0) += panel-qy45043a0.o
+ obj-$(CONFIG_DRM_PANEL_BETAFPV_VR04_PRO) += panel-gm8773c.o
++obj-$(CONFIG_DRM_PANEL_GOGGLES_L_BT1120) += panel-goggles-l-bt1120.o
+diff --git a/drivers/gpu/drm/artosyn/artosyn_display.h b/drivers/gpu/drm/artosyn/artosyn_display.h
+index 137d5ad..a2ce299 100644
+--- a/drivers/gpu/drm/artosyn/artosyn_display.h
++++ b/drivers/gpu/drm/artosyn/artosyn_display.h
+@@ -7,7 +7,7 @@
+ 
+ enum ar_display_profile {
+ 	AR_DISPLAY_INVALID, AR_DISPLAY_1080P60, AR_DISPLAY_60HZ, AR_DISPLAY_HDMI, AR_DISPLAY_P1_GOGGLE,
+-	AR_DISPLAY_P1_GOGGLE_PRO,
++	AR_DISPLAY_P1_GOGGLE_PRO, AR_DISPLAY_GOGGLES_L,
+ };
+ 
+ static inline enum ar_display_profile ar_display_profile(const char *name)
+@@ -22,6 +22,8 @@ static inline enum ar_display_profile ar_display_profile(const char *name)
+ 		return AR_DISPLAY_P1_GOGGLE;
+ 	if (!strcmp(name, "p1-goggle-pro-1080p"))
+ 		return AR_DISPLAY_P1_GOGGLE_PRO;
++	if (!strcmp(name, "goggles-l-bt1120"))
++		return AR_DISPLAY_GOGGLES_L;
+ 	return AR_DISPLAY_INVALID;
+ }
+ 
+@@ -58,6 +60,15 @@ static const struct ar_display_timing ar_p1_timing =
+ static const struct ar_display_timing ar_p1_pro_timing =
+ 	{ 16, 148500, false, 2200, 2008, 2052, 33, 111, 1650 };
+ 
++/* Caddx Goggles L / Walksnail Ascent L 16-bit BT.1120 DVP raster
++ * (stock ar_ldy_gnd::vo_init_bt1120 + reg_panel_set): 1920x1080 active,
++ * Htotal 2200 (Hpw=280, Hfp=0, Hbp=0 -> hsync_start=1920, hsync_end=2200),
++ * Vtotal 1125 (Vpw=45, Vfp=0, Vbp=0 -> vsync_start=1080, vsync_end=1125),
++ * 148.5 MHz @ 60 Hz. The panel advertises nominal CEA-16 1080p60.
++ */
++static const struct ar_display_timing ar_goggles_l_timing =
++	{ 16, 148500, false, 2200, 1920, 2200, 0, 0, 0 };
++
+ static inline const struct ar_display_timing *
+ ar_display_timing(enum ar_display_profile profile, const struct drm_display_mode *mode)
+ {
+@@ -68,6 +79,8 @@ ar_display_timing(enum ar_display_profile profile, const struct drm_display_mode
+ 		return vic == 16 && mode->clock == 148500 ? &ar_p1_timing : NULL;
+ 	if (profile == AR_DISPLAY_P1_GOGGLE_PRO)
+ 		return vic == 16 && mode->clock == 148500 ? &ar_p1_pro_timing : NULL;
++	if (profile == AR_DISPLAY_GOGGLES_L)
++		return vic == 16 && mode->clock == 148500 ? &ar_goggles_l_timing : NULL;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(ar_display_timings); i++) {
+ 		const struct ar_display_timing *t = &ar_display_timings[i];
+diff --git a/drivers/gpu/drm/artosyn/artosyn_vo.c b/drivers/gpu/drm/artosyn/artosyn_vo.c
+index 7286c33..0321d18 100644
+--- a/drivers/gpu/drm/artosyn/artosyn_vo.c
++++ b/drivers/gpu/drm/artosyn/artosyn_vo.c
+@@ -44,7 +44,10 @@
+ #define  VO_GLOBAL_SRESET	BIT(12)
+ #define VO_FB_BASE0	0x1400
+ #define VO_FB_STRIDE	0x1408
++#define VO_DITHER_CTRL	0x1410
+ #define VO_PANEL_CTRL	0x1418
++#define VO_DITHER_TBL0	0x1420
++#define VO_DITHER_TBL1	0x1428
+ #define VO_H_ACT_FP	0x1430
+ #define VO_H_SA_BP	0x1438
+ #define VO_V_ACT_FP	0x1440
+@@ -77,7 +80,18 @@
+ #define VO_V_FILTER_INDEX	0x1a08
+ #define VO_V_FILTER_DATA	0x1a10
+ #define VO_QOS		0xff00
++#define VO_OUT_CSC_BASE	0x1ec0
+ #define VO_DPI_CTRL	0x1f40
++#define VO_DVP_OUT_CTRL	0x1f70
++
++/* MIPI TX PLL block (0x08850000, stock ar_clk_src_claim(0x26, 594000000)):
++ * drives mipi_tx_pll_div2 = 594 MHz for 2x pixclk = 297 MHz (148.5 MHz BT.1120).
++ */
++#define AR_PLL_PHY_RSTZ		0x0a0
++#define AR_PLL_DIV		0x2c0
++#define AR_PLL_CTRL		0x2c4
++#define AR_PLL_RANGE		0x38c
++#define AR_PLL_DIV_594M		0x06bbe7dd /* int(8e9 * 2^24 / 1.188e9) */
+ 
+ /* Gnd485 stock reg_overlay_set: bank 0, independent of primary Y/U/V.
+  * Format 6 = A8R8G8B8, swizzle 1; alpha 0x3140 = straight source-over.
+@@ -105,6 +119,7 @@ struct ar_vo {
+ 	void __iomem			*crg;
+ 	void __iomem			*qos;
+ 	struct regmap			*dc;
++	struct regmap			*pll;
+ 	void __iomem			*pixreg;
+ 	u32				cur_cfg;
+ 	u32				cur_src;	/* programmed source size, w | h << 16 */
+@@ -139,6 +154,21 @@ static const u32 ar_vo_csc_709_limited[] = {
+ 	1, 0x00ff0000, 0x00ff0000, 0x00ff0000,
+ };
+ 
++/* BT.709 limited-range RGB -> YCbCr output CSC (stock libmpp_service.so csc[0]).
++ * Keeps Y in 16..234 and Cb/Cr in 16..240 so BT.1120 EAV/SAV 0x00/0xFF codes
++ * never collide with active video data.
++ */
++static const u32 ar_vo_out_csc_709_limited[] = {
++	0x000000bb, 0x00000275, 0x0000003f, 0x00004200,
++	0x0000ff99, 0x0000fea6, 0x000001c2, 0x00020200,
++	0x000001c2, 0x0000fe67, 0x0000ffd7, 0x00020200,
++	0x00000001,
++};
++
++static const u32 ar_vo_out_csc_clamps[] = {
++	0x00ea0010, 0x00f00010, 0x00f00010,
++};
++
+ /* Three-tap polyphase filter: 17 phases of nine signed Q14 slots, first
+  * tuned for 3:2. The phases interpolate between source pixels, so any ratio
+  * uses it; both axes. Unused taps and the rest of filter RAM are zero.
+@@ -250,6 +280,9 @@ static void ar_vo_set_fb_addr(struct ar_vo *vo, struct drm_plane_state *state)
+ #define VO_1080P60_DPI_FORMAT 5
+ #define VO_1080P60_PANEL_CTRL 0x111
+ #define VO_1080P60_DPI_CTRL 0x00120000
++/* Stock reg_dpi_set + init_dvp_port for 16-bit BT.1120 YCR_YCB internal sync. */
++#define VO_BT1120_DPI_CTRL 0x00110211
++#define VO_BT1120_DVP_CTRL 0x002c0181
+ 
+ /* Share the CRG register lock with the independent GE2D engine. */
+ static void ar_vo_crg_update(struct ar_vo *vo, u32 mask, u32 value)
+@@ -270,9 +303,21 @@ static void ar_vo_pipe_enable(struct drm_simple_display_pipe *pipe,
+ 	u32 g;
+ 	unsigned int i;
+ 
+-	/* MIPI_TX_PLL / 2 / 3 feeds the internal DC raster. */
+-	writel((readl(vo->pixreg) & ~GENMASK(10, 0)) | BIT(12) | 0x702,
+-	       vo->pixreg);
++	if (vo->profile == AR_DISPLAY_GOGGLES_L) {
++		/* Stock dc_power_on: MIPI_TX_PLL_DIV2 = 594 MHz, mux 7, div 1 -> 297 MHz (2x 148.5 MHz). */
++		if (vo->pll) {
++			regmap_write(vo->pll, AR_PLL_PHY_RSTZ, 0x00000002);
++			regmap_write(vo->pll, AR_PLL_CTRL, 0x0410b016);
++			regmap_write(vo->pll, AR_PLL_RANGE, 0x00011400);
++			regmap_write(vo->pll, AR_PLL_DIV, AR_PLL_DIV_594M);
++		}
++		writel((readl(vo->pixreg) & ~GENMASK(10, 0)) | BIT(12) | 0x701,
++		       vo->pixreg);
++	} else {
++		/* MIPI_TX_PLL / 2 / 3 feeds the internal DC raster. */
++		writel((readl(vo->pixreg) & ~GENMASK(10, 0)) | BIT(12) | 0x702,
++		       vo->pixreg);
++	}
+ 
+ 	/* Enable DC fetch clocks, release reset, pulse bits 9/10. */
+ 	ar_vo_crg_update(vo, BIT(0), BIT(0));
+@@ -299,6 +344,7 @@ static void ar_vo_pipe_enable(struct drm_simple_display_pipe *pipe,
+ 	writel(vo->profile == AR_DISPLAY_P1_GOGGLE ? 0x04780438 :
+ 	       (mode->vtotal << 16) | mode->vdisplay, vo->regs + VO_V_ACT_FP);
+ 	writel(vo->profile == AR_DISPLAY_P1_GOGGLE ? 0x422c8458 :
++	       vo->profile == AR_DISPLAY_GOGGLES_L ? 0x42328438 :
+ 	       VO_SYNC_VALID | (mode->vsync_end << 15) | mode->vsync_start, vo->regs + VO_V_SA_BP);
+ 
+ 	writel((mode->vdisplay << 15) | mode->hdisplay, vo->regs + VO_FB_SIZE);
+@@ -311,7 +357,25 @@ static void ar_vo_pipe_enable(struct drm_simple_display_pipe *pipe,
+ 
+ 	writel(VO_1080P60_DPI_FORMAT, vo->regs + VO_DPI_FORMAT);
+ 	writel(VO_1080P60_PANEL_CTRL, vo->regs + VO_PANEL_CTRL);
+-	writel(VO_1080P60_DPI_CTRL, vo->regs + VO_DPI_CTRL);
++	if (vo->profile == AR_DISPLAY_GOGGLES_L) {
++		writel(VO_BT1120_DPI_CTRL, vo->regs + VO_DPI_CTRL);
++		writel(VO_BT1120_DVP_CTRL, vo->regs + VO_DVP_OUT_CTRL);
++		for (i = 0; i < ARRAY_SIZE(ar_vo_out_csc_709_limited); i++)
++			writel(ar_vo_out_csc_709_limited[i],
++			       vo->regs + VO_OUT_CSC_BASE + i * 8);
++		for (i = 0; i < ARRAY_SIZE(ar_vo_out_csc_clamps); i++) {
++			u32 reg = VO_OUT_CSC_BASE +
++				  (ARRAY_SIZE(ar_vo_out_csc_709_limited) + i) * 8;
++			writel((readl(vo->regs + reg) & 0xff00ff00) |
++			       ar_vo_out_csc_clamps[i], vo->regs + reg);
++		}
++		/* Stock ar_ldy_gnd post-init 8-bit temporal/spatial dither table. */
++		writel(0x80000000, vo->regs + VO_DITHER_CTRL);
++		writel(0x6e4ca280, vo->regs + VO_DITHER_TBL0);
++		writel(0x5d7f91b3, vo->regs + VO_DITHER_TBL1);
++	} else {
++		writel(VO_1080P60_DPI_CTRL, vo->regs + VO_DPI_CTRL);
++	}
+ 	writel(0xff, vo->qos);
+ 
+ 	vo->cur_cfg = (5 << 26) | BIT(0); /* opaque XRGB8888, not yet started */
+@@ -364,6 +428,8 @@ static void ar_vo_pipe_disable(struct drm_simple_display_pipe *pipe)
+ 	writel(0, vo->regs + VO_OVL_CONFIG);
+ 	drm_crtc_vblank_off(&pipe->crtc);
+ 	writel(0, vo->regs + VO_MAIN_CTRL);
++	if (vo->profile == AR_DISPLAY_GOGGLES_L)
++		writel(0, vo->regs + VO_DVP_OUT_CTRL);
+ 
+ 	vo->cur_cfg &= ~VO_MAIN_START;
+ }
+@@ -681,6 +747,11 @@ static int ar_vo_probe(struct platform_device *pdev)
+ 		if (IS_ERR(vo->dc))
+ 			return PTR_ERR(vo->dc);
+ 	}
++	if (of_find_property(dev->of_node, "artosyn,pll-syscon", NULL)) {
++		vo->pll = syscon_regmap_lookup_by_phandle(dev->of_node, "artosyn,pll-syscon");
++		if (IS_ERR(vo->pll))
++			return PTR_ERR(vo->pll);
++	}
+ 	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "qos")) {
+ 		vo->qos = devm_platform_ioremap_resource_byname(pdev, "qos");
+ 		if (IS_ERR(vo->qos))
+diff --git a/drivers/gpu/drm/artosyn/panel-goggles-l-bt1120.c b/drivers/gpu/drm/artosyn/panel-goggles-l-bt1120.c
+new file mode 100644
+index 0000000..0194d30
+--- /dev/null
++++ b/drivers/gpu/drm/artosyn/panel-goggles-l-bt1120.c
+@@ -0,0 +1,105 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * panel-goggles-l-bt1120.c - DRM panel driver for the Caddx Goggles L /
++ * Walksnail Ascent L 16-bit BT.1120 DVP LCD panel (1920x1080@60).
++ *
++ * The panel receives 16-bit BT.1120 YCrCb 4:2:2 with internal EAV/SAV sync
++ * directly from the AR9311 VO DVP port (no MIPI-DSI bridge). Nominal CEA-16
++ * 1080p60 (148.5 MHz) is advertised here so artosyn_vo selects the verified
++ * ar_goggles_l_timing hardware raster (Htotal 2200, Vtotal 1125, Hpw 280, Vpw 45).
++ *
++ * Backlight is deliberately not attached via drm_panel_of_backlight so
++ * pwm-backlight stays off until userspace / S45goggles-l-panel finishes
++ * sequencing the LCD rails and I2C-4 0x3e +/-6.0V bias IC.
++ */
++
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++
++#include <drm/drm_connector.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_panel.h>
++
++struct goggles_l_panel {
++	struct drm_panel panel;
++};
++
++static const struct drm_display_mode goggles_l_mode = {
++	.clock		= 148500,
++	.flags		= DRM_MODE_FLAG_PHSYNC | DRM_MODE_FLAG_PVSYNC,
++	.hdisplay	= 1920,
++	.hsync_start	= 1920 + 88,
++	.hsync_end	= 1920 + 88 + 44,
++	.htotal		= 1920 + 88 + 44 + 148,
++	.vdisplay	= 1080,
++	.vsync_start	= 1080 + 4,
++	.vsync_end	= 1080 + 4 + 5,
++	.vtotal		= 1080 + 4 + 5 + 36,
++	.width_mm	= 0,
++	.height_mm	= 0,
++};
++
++static int goggles_l_panel_get_modes(struct drm_panel *panel,
++				     struct drm_connector *connector)
++{
++	struct drm_display_mode *mode;
++
++	mode = drm_mode_duplicate(connector->dev, &goggles_l_mode);
++	if (!mode)
++		return -ENOMEM;
++
++	drm_mode_set_name(mode);
++	mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
++	drm_mode_probed_add(connector, mode);
++
++	connector->display_info.width_mm = mode->width_mm;
++	connector->display_info.height_mm = mode->height_mm;
++	return 1;
++}
++
++static const struct drm_panel_funcs goggles_l_panel_funcs = {
++	.get_modes = goggles_l_panel_get_modes,
++};
++
++static int goggles_l_panel_probe(struct platform_device *pdev)
++{
++	struct goggles_l_panel *ctx;
++
++	ctx = devm_kzalloc(&pdev->dev, sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return -ENOMEM;
++
++	platform_set_drvdata(pdev, ctx);
++	drm_panel_init(&ctx->panel, &pdev->dev, &goggles_l_panel_funcs,
++		       DRM_MODE_CONNECTOR_DPI);
++	drm_panel_add(&ctx->panel);
++
++	return 0;
++}
++
++static void goggles_l_panel_remove(struct platform_device *pdev)
++{
++	struct goggles_l_panel *ctx = platform_get_drvdata(pdev);
++
++	drm_panel_remove(&ctx->panel);
++}
++
++static const struct of_device_id goggles_l_panel_of_match[] = {
++	{ .compatible = "caddx,goggles-l-bt1120" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, goggles_l_panel_of_match);
++
++static struct platform_driver goggles_l_panel_driver = {
++	.probe = goggles_l_panel_probe,
++	.remove = goggles_l_panel_remove,
++	.driver = {
++		.name = "panel-goggles-l-bt1120",
++		.of_match_table = goggles_l_panel_of_match,
++	},
++};
++module_platform_driver(goggles_l_panel_driver);
++
++MODULE_DESCRIPTION("Caddx Goggles L 16-bit BT.1120 DVP LCD panel");
++MODULE_LICENSE("GPL");

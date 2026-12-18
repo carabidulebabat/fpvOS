@@ -1,0 +1,191 @@
+diff --git a/bsp/ascent_panel.hpp b/bsp/ascent_panel.hpp
+--- a/bsp/ascent_panel.hpp
++++ b/bsp/ascent_panel.hpp
+@@ -47,6 +47,62 @@ inline Key decode(uint16_t word) {
+     return Key::None;
+ }
+ } // namespace gnd485
++
++// Caddx Goggles L (board_id=401): all 8 inputs (5-way joystick + REC + BACK +
++// LINK) are decoded from an analog resistor-ladder voltage via ADC (NO GPIO).
++// Supports SoC SARADC (AR_ADC_CHN_0 via kernel adc-keys / IIO) and /dev/i2c-1
++// @ 0x54 fallback. Display driver is untouched.
++namespace goggles_l {
++constexpr const char *compatible = "caddx,goggles-l";
++constexpr const char *adc_keys_device = "goggles-l-adc-keys";
++constexpr const char *iio_raw_path = "/sys/bus/iio/devices/iio:device0/in_voltage0_raw";
++constexpr const char *iio_scale_path = "/sys/bus/iio/devices/iio:device0/in_voltage_scale";
++constexpr const char *i2c_adc_device = "/dev/i2c-1";
++constexpr uint16_t i2c_adc_address = 0x54;
++constexpr uint8_t i2c_adc_register = 0;
++constexpr int saradc_floor_mv = 14;
++constexpr int saradc_tolerance_mv = 79;
++constexpr int i2c_floor_mv = 49;
++constexpr int i2c_tolerance_mv = 89;
++
++struct Level {
++    Key key;
++    int mv;
++};
++// SoC SARADC AR_ADC_CHN_0 resistor ladder (ar_ldy_gnd @ 0x5d4fd8)
++constexpr Level saradc_levels[] = {{Key::Rec, 290}, {Key::Back, 500}, {Key::Up, 705}, {Key::Left, 915}, {Key::Right, 1120}, {Key::Ok, 1320}, {Key::Down, 1525}, {Key::Link, 1725}};
++// External I2C-1 0x54 resistor ladder (ar_ldy_gnd @ 0x5d5088)
++constexpr Level i2c_levels[] = {{Key::Rec, 400}, {Key::Back, 600}, {Key::Up, 800}, {Key::Left, 1000}, {Key::Right, 1200}, {Key::Ok, 1400}, {Key::Down, 1600}, {Key::Link, 1800}};
++
++struct EvdevButton {
++    unsigned code;
++    Key key;
++};
++constexpr EvdevButton evdev_buttons[] = {
++    {KEY_WPS_BUTTON, Key::Link}, {KEY_RECORD, Key::Rec}, {KEY_ESC, Key::Back},
++    {KEY_UP, Key::Up},           {KEY_DOWN, Key::Down},  {KEY_LEFT, Key::Left},
++    {KEY_RIGHT, Key::Right},     {KEY_ENTER, Key::Ok},
++};
++
++inline Key decode_saradc_mv(int mv) {
++    if (mv <= saradc_floor_mv)
++        return Key::None;
++    for (const auto &level : saradc_levels)
++        if (mv >= level.mv - saradc_tolerance_mv && mv <= level.mv + saradc_tolerance_mv)
++            return level.key;
++    return Key::None;
++}
++
++inline Key decode_i2c_word(uint16_t word) {
++    const int mv = ((word >> 4) & 255) * 3300 / 256;
++    if (mv <= i2c_floor_mv)
++        return Key::None;
++    for (const auto &level : i2c_levels)
++        if (mv >= level.mv - i2c_tolerance_mv && mv <= level.mv + i2c_tolerance_mv)
++            return level.key;
++    return Key::None;
++}
++} // namespace goggles_l
+ 
+ // Skyzone SteadyDigital: seven GPIO keys as one polled evdev device (fpvOS DT
+ // label). PAIR is this board's LINK. No beeper. The d-pad centre is hard to
+
+diff --git a/platform/ascent_panel.cpp b/platform/ascent_panel.cpp
+--- a/platform/ascent_panel.cpp
++++ b/platform/ascent_panel.cpp
+@@ -85,6 +85,29 @@ PanelKey steadydigital_key(int fd, bool &ok) {
+             return button.key;
+     return PanelKey::None;
+ }
++PanelKey goggles_l_evdev_key(int fd, bool &ok) {
++    unsigned long bits[(KEY_MAX + 8 * sizeof(unsigned long)) / (8 * sizeof(unsigned long))]{};
++    ok = ioctl(fd, EVIOCGKEY(sizeof(bits)), bits) >= 0;
++    if (!ok)
++        return PanelKey::None;
++    for (const auto &button : board::goggles_l::evdev_buttons)
++        if (key_down(bits, button.code))
++            return button.key;
++    return PanelKey::None;
++}
++bool read_saradc_mv(int &mv_out) {
++    std::ifstream raw_f(board::goggles_l::iio_raw_path);
++    double raw = 0.0;
++    if (!(raw_f >> raw))
++        return false;
++    double scale = 1800.0 / 4095.0; // 12-bit 1.8V default if scale attr absent
++    std::ifstream scale_f(board::goggles_l::iio_scale_path);
++    double parsed_scale = 0.0;
++    if (scale_f >> parsed_scale && parsed_scale > 0.0)
++        scale = parsed_scale;
++    mv_out = int(raw * scale + 0.5);
++    return true;
++}
+ struct Pwm {
+     std::string chip, channel;
+     bool owned = false;
+@@ -134,6 +157,8 @@ struct AscentPanel::Impl {
+     Fd adc, gpio, keys;
+     Pwm pwm;
+     bool pwm_ready = false;
++    bool is_goggles_l = false;
++    bool use_saradc_iio = false;
+     std::mutex mutex;
+     std::condition_variable wake;
+     bool stop = false;
+@@ -149,6 +174,9 @@ struct AscentPanel::Impl {
+                 keys.value = -1;
+             }
+             printf("panel: SteadyDigital keys=%s\n", keys.value >= 0 ? "ready" : "unavailable");
++        } else if (board_is(board::goggles_l::compatible)) {
++            is_goggles_l = true;
++            open_goggles_l();
+         } else if (!board_is(board::gnd485::compatible)) {
+             printf("panel: no front panel known for this board\n");
+         } else {
+@@ -163,6 +191,37 @@ struct AscentPanel::Impl {
+             throw;
+         }
+     }
++    void open_goggles_l() {
++        // Priority 1: /dev/i2c-1 @ 0x54 external ADC081C021 ladder (verified on V1.1 hardware)
++        adc.value = open(board::goggles_l::i2c_adc_device, O_RDWR | O_CLOEXEC);
++        if (adc.value >= 0) {
++            uint8_t reg = board::goggles_l::i2c_adc_register, bytes[2]{};
++            i2c_msg messages[] = {{board::goggles_l::i2c_adc_address, 0, 1, &reg},
++                                  {board::goggles_l::i2c_adc_address, I2C_M_RD, 2, bytes}};
++            i2c_rdwr_ioctl_data transfer{messages, 2};
++            if (ioctl(adc.value, I2C_RDWR, &transfer) != 2 ||
++                flock(adc.value, LOCK_EX | LOCK_NB) != 0) {
++                close(adc.value);
++                adc.value = -1;
++            }
++        }
++        // Priority 2: kernel adc-keys evdev (backed by SoC SARADC ch0)
++        if (adc.value < 0) {
++            keys.value = open_evdev(board::goggles_l::adc_keys_device);
++            if (keys.value >= 0 && flock(keys.value, LOCK_EX | LOCK_NB) != 0) {
++                close(keys.value);
++                keys.value = -1;
++            }
++        }
++        // Priority 3: direct IIO sysfs SARADC ch0 fallback
++        int probe_mv = 0;
++        if (adc.value < 0 && keys.value < 0 && read_saradc_mv(probe_mv))
++            use_saradc_iio = true;
++        printf("panel: Goggles L analog ADC (evdev=%s iio=%s i2c1=%s, no GPIO)\n",
++               keys.value >= 0 ? "ready" : "off",
++               use_saradc_iio ? "ready" : "off",
++               adc.value >= 0 ? "ready" : "off");
++    }
+     void open_gnd485() {
+         adc.value = open(board::gnd485::adc_device, O_RDWR | O_CLOEXEC);
+         // Prevent another Kestrel instance consuming the same ADC presses.
+@@ -212,18 +275,28 @@ struct AscentPanel::Impl {
+                     return;
+             }
+             if (adc.value >= 0) {
+-                uint8_t reg = board::gnd485::adc_register, bytes[2]{};
+-                i2c_msg messages[] = {{board::gnd485::adc_address, 0, 1, &reg},
+-                                      {board::gnd485::adc_address, I2C_M_RD, 2, bytes}};
++                uint8_t reg = is_goggles_l ? board::goggles_l::i2c_adc_register : board::gnd485::adc_register;
++                uint16_t addr = is_goggles_l ? board::goggles_l::i2c_adc_address : board::gnd485::adc_address;
++                uint8_t bytes[2]{};
++                i2c_msg messages[] = {{addr, 0, 1, &reg}, {addr, I2C_M_RD, 2, bytes}};
+                 i2c_rdwr_ioctl_data transfer{messages, 2};
+                 const bool ok = ioctl(adc.value, I2C_RDWR, &transfer) == 2;
+                 report(ok, adc_failed, "ADC");
+-                push(adc_keys.sample(board::gnd485::decode(uint16_t(bytes[0]) << 8 | bytes[1]), ok, now_ms()));
++                const uint16_t word = uint16_t(bytes[0]) << 8 | bytes[1];
++                const PanelKey k = is_goggles_l ? board::goggles_l::decode_i2c_word(word) : board::gnd485::decode(word);
++                push(adc_keys.sample(k, ok, now_ms()));
++            }
++            if (use_saradc_iio) {
++                int mv = 0;
++                const bool ok = read_saradc_mv(mv);
++                report(ok, adc_failed, "SARADC");
++                push(adc_keys.sample(board::goggles_l::decode_saradc_mv(mv), ok, now_ms()));
+             }
+             if (keys.value >= 0) {
+                 bool ok = false;
+-                const PanelKey key = steadydigital_key(keys.value, ok);
++                const PanelKey key = is_goggles_l ? goggles_l_evdev_key(keys.value, ok)
++                                                  : steadydigital_key(keys.value, ok);
+                 report(ok, keys_failed, "keys");
+                 push(gpio_keys.sample(key, ok, now_ms()));
+             }
+             if (gpio.value >= 0) {
